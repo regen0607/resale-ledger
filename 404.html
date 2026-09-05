@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>중고거래 장부</title>
+  <script>
+    // GitHub Pages는 없는 경로에 이 페이지를 보여줍니다. 앱의 시작 화면으로 되돌립니다.
+    (function () {
+      var parts = location.pathname.split('/').filter(Boolean);
+      var base = '/';
+      if (/\.github\.io$/i.test(location.hostname) && parts.length > 0) base = '/' + parts[0] + '/';
+      location.replace(base + (location.hash || '#/ledger'));
+    })();
+  </script>
+</head>
+<body style="font-family:sans-serif;padding:24px">
+  <p>앱으로 이동 중입니다… 자동으로 이동하지 않으면 <a href="./">여기</a>를 누르세요.</p>
+</body>
+</html>
