@@ -1,14 +1,18 @@
 /* 중고거래 장부 — app.js
- * 정적 웹앱. 모든 데이터는 이 브라우저의 localStorage에만 저장됩니다.
- * 외부 서버로 어떤 데이터도 전송하지 않습니다.
+ * 정적 웹앱. 장부는 이 브라우저의 localStorage에 저장됩니다.
+ * 선택 사항인 "기기 간 동기화"를 켜면 사용자가 지정한 GitHub 비공개 저장소에만 장부 파일을 올리고 내려받습니다.
+ * 그 밖의 외부 서버로는 어떤 데이터도 전송하지 않습니다.
  */
 (function () {
   'use strict';
 
   var APP_NAME = '중고거래 장부';
-  var APP_VERSION = '1.0.0';
+  var APP_VERSION = '1.1.0';
   var STORAGE_KEY = 'resale-ledger:v1';
   var UI_KEY = 'resale-ledger:ui';
+  var SYNC_KEY = 'resale-ledger:sync';
+  var SYNC_FILE = 'ledger.json';
+  var TOMBSTONE_DAYS = 180;
 
   var CATEGORIES = [
     { id: 'phone', label: '휴대폰' },
@@ -52,7 +56,28 @@
     if (isNaN(d)) return '없음';
     return d.getFullYear() + '.' + pad(d.getMonth() + 1) + '.' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
   }
+  function fmtAgo(iso) {
+    if (!iso) return '없음';
+    var diff = Date.now() - new Date(iso).getTime();
+    if (isNaN(diff)) return '없음';
+    if (diff < 60000) return '방금';
+    if (diff < 3600000) return Math.floor(diff / 60000) + '분 전';
+    if (diff < 86400000) return Math.floor(diff / 3600000) + '시간 전';
+    return Math.floor(diff / 86400000) + '일 전';
+  }
   function monthOf(s) { return s && /^\d{4}-\d{2}/.test(s) ? s.slice(0, 7) : ''; }
+  function b64encodeUtf8(str) {
+    var bytes = new TextEncoder().encode(str);
+    var bin = '';
+    for (var i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(bin);
+  }
+  function b64decodeUtf8(b64) {
+    var bin = atob(String(b64).replace(/\s/g, ''));
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  }
 
   // ---------- 환경 ----------
   var ua = navigator.userAgent || '';
@@ -80,15 +105,20 @@
     // 실제 앱이 열리는 주소(쿼리·해시 제외, 하위 경로 포함). 예: https://아이디.github.io/resale-ledger/
     return new URL('./', location.href).href;
   }
+  function defaultOwner() {
+    // GitHub Pages(아이디.github.io)에서 열렸으면 그 아이디를 기본값으로 제안
+    var m = /^([a-z0-9-]+)\.github\.io$/i.exec(location.hostname);
+    return m ? m[1] : '';
+  }
 
   // ---------- 저장 ----------
   function emptyData() {
-    return { app: 'resale-ledger', version: 1, items: [], expenses: [], settings: { createdAt: nowIso(), lastBackupAt: null } };
+    return { app: 'resale-ledger', version: 2, items: [], expenses: [], deleted: [], settings: { createdAt: nowIso(), lastBackupAt: null } };
   }
   function normalizeItem(it) {
     it = it || {};
-    var o = {
-      id: it.id || uid(),
+    return {
+      id: String(it.id || uid()),
       category: CAT[it.category] ? it.category : 'other',
       name: String(it.name || '').trim(),
       spec: String(it.spec || '').trim(),
@@ -106,12 +136,11 @@
       createdAt: it.createdAt || nowIso(),
       updatedAt: it.updatedAt || it.createdAt || nowIso()
     };
-    return o;
   }
   function normalizeExpense(e) {
     e = e || {};
     return {
-      id: e.id || uid(),
+      id: String(e.id || uid()),
       date: String(e.date || ''),
       name: String(e.name || '').trim(),
       amount: num(e.amount),
@@ -120,11 +149,16 @@
       updatedAt: e.updatedAt || e.createdAt || nowIso()
     };
   }
+  function normalizeTomb(t) {
+    if (!t || !t.id || !t.at) return null;
+    return { id: String(t.id), kind: t.kind === 'expense' ? 'expense' : 'item', at: String(t.at) };
+  }
   function normalize(d) {
     var base = emptyData();
     if (!d || typeof d !== 'object') return base;
     base.items = Array.isArray(d.items) ? d.items.map(normalizeItem) : [];
     base.expenses = Array.isArray(d.expenses) ? d.expenses.map(normalizeExpense) : [];
+    base.deleted = Array.isArray(d.deleted) ? d.deleted.map(normalizeTomb).filter(Boolean) : [];
     if (d.settings && typeof d.settings === 'object') {
       base.settings.createdAt = d.settings.createdAt || base.settings.createdAt;
       base.settings.lastBackupAt = d.settings.lastBackupAt || null;
@@ -148,7 +182,7 @@
       if (ui && typeof ui === 'object') Object.assign(state.ui, ui);
     } catch (e) { /* ignore */ }
   }
-  function save() {
+  function save(opts) {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state.data));
       state.storageOk = true;
@@ -157,8 +191,47 @@
       state.storageOk = false;
       toast('저장하지 못했습니다. 브라우저 저장 공간이나 시크릿 모드 여부를 확인하세요.');
     }
+    if (!(opts && opts.silent)) scheduleSync(1500);
   }
   function saveUi() { try { sessionStorage.setItem(UI_KEY, JSON.stringify(state.ui)); } catch (e) { /* ignore */ } }
+  function markDeleted(kind, id) {
+    state.data.deleted = (state.data.deleted || []).filter(function (t) { return !(t.kind === kind && t.id === id); });
+    state.data.deleted.push({ id: String(id), kind: kind, at: nowIso() });
+  }
+
+  // ---------- 병합 (백업 복원·동기화 공용) ----------
+  function mergeData(a, b) {
+    var tomb = {};
+    [].concat(a.deleted || [], b.deleted || []).forEach(function (t) {
+      var k = t.kind + ':' + t.id;
+      if (!tomb[k] || String(t.at) > String(tomb[k].at)) tomb[k] = t;
+    });
+    function mergeList(x, y, kind) {
+      var map = {};
+      x.concat(y).forEach(function (o) {
+        var old = map[o.id];
+        if (!old || String(o.updatedAt || '') > String(old.updatedAt || '')) map[o.id] = o;
+      });
+      Object.keys(map).forEach(function (id) {
+        var t = tomb[kind + ':' + id];
+        if (!t) return;
+        if (String(t.at) >= String(map[id].updatedAt || '')) delete map[id]; // 삭제가 더 최근
+        else delete tomb[kind + ':' + id]; // 삭제 뒤에 다시 수정됨 → 살림
+      });
+      return Object.keys(map).map(function (k) { return map[k]; });
+    }
+    var items = mergeList(a.items || [], b.items || [], 'item');
+    var expenses = mergeList(a.expenses || [], b.expenses || [], 'expense');
+    var limit = Date.now() - TOMBSTONE_DAYS * 86400000;
+    var deleted = Object.keys(tomb).map(function (k) { return tomb[k]; }).filter(function (t) { var ms = Date.parse(t.at); return isNaN(ms) || ms > limit; });
+    return { items: items, expenses: expenses, deleted: deleted };
+  }
+  function fingerprint(set) {
+    function norm(arr, key) { return (arr || []).slice().sort(function (p, q) { return String(p[key]) < String(q[key]) ? -1 : String(p[key]) > String(q[key]) ? 1 : 0; }); }
+    return JSON.stringify({ i: norm(set.items, 'id'), e: norm(set.expenses, 'id'), d: norm((set.deleted || []).map(function (t) { return t.kind + ':' + t.id + ':' + t.at; }).map(function (s) { return { k: s }; }), 'k') });
+  }
+  function localSet() { return { items: state.data.items, expenses: state.data.expenses, deleted: state.data.deleted || [] }; }
+  function applySet(set) { state.data.items = set.items; state.data.expenses = set.expenses; state.data.deleted = set.deleted; }
 
   // ---------- 계산 ----------
   function itemCost(it) { return num(it.buyPrice) + num(it.buyExtra); }
@@ -196,7 +269,8 @@
   function modal(o) {
     return new Promise(function (resolve) {
       var root = $('#modal-root');
-      var actions = (o.actions || [{ label: '확인', value: true, kind: 'primary' }]).map(function (a, i) {
+      var acts = o.actions || [{ label: '확인', value: true, kind: 'primary' }];
+      var actions = acts.map(function (a, i) {
         return '<button type="button" class="btn ' + (a.kind || '') + '" data-i="' + i + '">' + esc(a.label) + '</button>';
       }).join('');
       root.innerHTML = '<div class="modal-bg"><div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">' +
@@ -205,7 +279,7 @@
         '<div class="actions">' + actions + '</div></div></div>';
       function close(v) { root.innerHTML = ''; resolve(v); }
       $$('.modal .actions button', root).forEach(function (b) {
-        b.addEventListener('click', function () { close((o.actions || [{ value: true }])[Number(b.dataset.i)].value); });
+        b.addEventListener('click', function () { close(acts[Number(b.dataset.i)].value); });
       });
       $('.modal-bg', root).addEventListener('click', function (e) { if (e.target === e.currentTarget && o.dismissible !== false) close(o.dismissValue); });
       var first = $('.modal .actions button', root);
@@ -270,14 +344,14 @@
     setTimeout(function () { a.remove(); URL.revokeObjectURL(url); }, 4000);
   }
   function backupPayload() {
-    return { app: 'resale-ledger', version: 1, exportedAt: nowIso(), items: state.data.items, expenses: state.data.expenses };
+    return { app: 'resale-ledger', version: 2, exportedAt: nowIso(), items: state.data.items, expenses: state.data.expenses, deleted: state.data.deleted || [] };
   }
   function backupFilename() { return '중고거래장부_백업_' + stamp() + '.json'; }
   function backupJson() {
     var text = JSON.stringify(backupPayload(), null, 2);
     downloadBlob(new Blob([text], { type: 'application/json' }), backupFilename());
     state.data.settings.lastBackupAt = nowIso();
-    save();
+    save({ silent: true });
     toast('백업 파일을 저장했습니다.');
     render();
   }
@@ -294,7 +368,7 @@
       var file = new File([JSON.stringify(backupPayload(), null, 2)], backupFilename(), { type: 'application/json' });
       return navigator.share({ files: [file], title: '중고거래 장부 백업' }).then(function () {
         state.data.settings.lastBackupAt = nowIso();
-        save(); render();
+        save({ silent: true }); render();
       }, function (err) {
         if (err && err.name === 'AbortError') return;
         toast('파일 공유가 안 되어 다운로드로 대신합니다.');
@@ -347,7 +421,8 @@
         '<p>파일 내용: 거래 <strong>' + incoming.items.length + '건</strong>, 기타 지출 <strong>' + incoming.expenses.length + '건</strong>' +
         (d.exportedAt ? ' <span class="muted small">(' + esc(fmtDateTime(d.exportedAt)) + ' 백업)</span>' : '') + '</p>' +
         '<p>현재 장부: 거래 ' + cur.items.length + '건, 기타 지출 ' + cur.expenses.length + '건</p>' +
-        '<p class="muted small">덮어쓰기: 현재 장부를 지우고 파일 내용으로 바꿉니다.<br>병합: 같은 항목(ID)은 더 최근에 수정된 쪽을 남기고, 나머지는 모두 합칩니다.</p>';
+        '<p class="muted small">덮어쓰기: 현재 장부를 지우고 파일 내용으로 바꿉니다.<br>병합: 같은 항목(ID)은 더 최근에 수정된 쪽을 남기고, 나머지는 모두 합칩니다.</p>' +
+        (sync.cfg ? '<p class="muted small">동기화가 켜져 있으면 복원 결과가 다른 기기에도 반영됩니다.</p>' : '');
       return modal({ title: '백업 복원', html: html, actions: [
         { label: '취소', value: 'cancel' },
         { label: '병합', value: 'merge' },
@@ -355,11 +430,19 @@
       ], dismissValue: 'cancel' }).then(function (mode) {
         if (mode === 'cancel') return;
         if (mode === 'replace') {
-          state.data.items = incoming.items;
-          state.data.expenses = incoming.expenses;
+          // 현재 항목 중 파일에 없는 것은 삭제 처리(동기화 시 다른 기기에서도 사라지도록)
+          var now = nowIso();
+          var keepI = {}; incoming.items.forEach(function (x) { keepI[x.id] = true; });
+          var keepE = {}; incoming.expenses.forEach(function (x) { keepE[x.id] = true; });
+          var tombs = incoming.deleted.slice();
+          state.data.items.forEach(function (x) { if (!keepI[x.id]) tombs.push({ id: x.id, kind: 'item', at: now }); });
+          state.data.expenses.forEach(function (x) { if (!keepE[x.id]) tombs.push({ id: x.id, kind: 'expense', at: now }); });
+          // 복원된 항목은 지금 시각으로 갱신해 예전 삭제 기록보다 우선하도록 함
+          incoming.items.forEach(function (x) { x.updatedAt = now; });
+          incoming.expenses.forEach(function (x) { x.updatedAt = now; });
+          applySet({ items: incoming.items, expenses: incoming.expenses, deleted: tombs });
         } else {
-          state.data.items = mergeById(state.data.items, incoming.items);
-          state.data.expenses = mergeById(state.data.expenses, incoming.expenses);
+          applySet(mergeData(localSet(), incoming));
         }
         save();
         toast(mode === 'replace' ? '백업 파일로 덮어썼습니다.' : '백업 파일을 병합했습니다.');
@@ -370,14 +453,195 @@
       modal({ title: '복원 실패', body: (e && e.message) || '파일을 읽을 수 없습니다.' });
     });
   }
-  function mergeById(cur, inc) {
-    var map = {};
-    cur.forEach(function (x) { map[x.id] = x; });
-    inc.forEach(function (x) {
-      var old = map[x.id];
-      if (!old || String(x.updatedAt || '') >= String(old.updatedAt || '')) map[x.id] = x;
+
+  // ---------- 기기 간 동기화 (GitHub 비공개 저장소) ----------
+  var sync = { cfg: null, status: 'off', lastSyncAt: null, error: '', busy: false, pending: false, timer: null, retries: 0 };
+  function loadSync() {
+    try {
+      var c = JSON.parse(localStorage.getItem(SYNC_KEY) || 'null');
+      if (c && c.owner && c.repo && c.token) {
+        sync.cfg = { owner: String(c.owner), repo: String(c.repo), token: String(c.token) };
+        sync.lastSyncAt = c.lastSyncAt || null;
+        sync.status = 'idle';
+      }
+    } catch (e) { /* ignore */ }
+  }
+  function saveSyncCfg() {
+    try {
+      if (!sync.cfg) { localStorage.removeItem(SYNC_KEY); return; }
+      localStorage.setItem(SYNC_KEY, JSON.stringify({ owner: sync.cfg.owner, repo: sync.cfg.repo, token: sync.cfg.token, lastSyncAt: sync.lastSyncAt }));
+    } catch (e) { /* ignore */ }
+  }
+  function ghHeaders(cfg, json) {
+    var h = { 'Authorization': 'Bearer ' + cfg.token, 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
+    if (json) h['Content-Type'] = 'application/json';
+    return h;
+  }
+  function ghRepoUrl(cfg) { return 'https://api.github.com/repos/' + encodeURIComponent(cfg.owner) + '/' + encodeURIComponent(cfg.repo); }
+  function ghFileUrl(cfg) { return ghRepoUrl(cfg) + '/contents/' + SYNC_FILE; }
+  function httpError(r) { var e = new Error('HTTP ' + r.status); e.status = r.status; return e; }
+  function ghCheckRepo(cfg) {
+    return fetch(ghRepoUrl(cfg), { headers: ghHeaders(cfg), cache: 'no-store' }).then(function (r) {
+      if (!r.ok) throw httpError(r);
+      return r.json();
+    }).then(function (j) {
+      if (j.permissions && j.permissions.push === false) { var e = new Error('no push'); e.status = 403; throw e; }
+      if (j.private === false) { var e2 = new Error('public repo'); e2.code = 'PUBLIC'; throw e2; }
+      return j;
     });
-    return Object.keys(map).map(function (k) { return map[k]; });
+  }
+  function ghGet(cfg) {
+    return fetch(ghFileUrl(cfg) + '?_=' + Date.now(), { headers: ghHeaders(cfg), cache: 'no-store' }).then(function (r) {
+      if (r.status === 404) return { exists: false };
+      if (!r.ok) throw httpError(r);
+      return r.json().then(function (j) {
+        var data = null;
+        try { data = JSON.parse(b64decodeUtf8(j.content)); } catch (e) { data = null; }
+        return { exists: true, sha: j.sha, data: data };
+      });
+    });
+  }
+  function ghPut(cfg, dataObj, sha) {
+    var body = { message: '장부 동기화 ' + nowIso(), content: b64encodeUtf8(JSON.stringify(dataObj, null, 1)) };
+    if (sha) body.sha = sha;
+    return fetch(ghFileUrl(cfg), { method: 'PUT', headers: ghHeaders(cfg, true), body: JSON.stringify(body) }).then(function (r) {
+      if (!r.ok) throw httpError(r);
+      return r.json();
+    });
+  }
+  function syncErrorMessage(e) {
+    if (!navigator.onLine) return '오프라인 — 연결되면 자동으로 다시 시도합니다';
+    var s = e && e.status;
+    if (s === 401) return '토큰이 잘못됐거나 만료됐습니다. 새 토큰을 발급해 다시 연결하세요';
+    if (s === 403) return '권한이 부족합니다. 토큰의 Repository permissions → Contents 를 Read and write 로 발급하세요';
+    if (s === 404) return '저장소를 찾을 수 없습니다. 아이디·저장소 이름과 토큰의 저장소 접근 권한을 확인하세요';
+    if (s === 409 || s === 422) return '동시에 수정되어 잠시 후 다시 시도합니다';
+    if (e && e.code === 'PUBLIC') return '이 저장소는 공개(Public) 저장소입니다. 장부는 반드시 비공개(Private) 저장소에 연결하세요';
+    if (e && /Failed to fetch|NetworkError|Load failed/i.test(e.message || '')) return '네트워크 오류';
+    return (e && e.message) || '알 수 없는 오류';
+  }
+  function setSyncStatus(status) {
+    sync.status = status;
+    updateBadge();
+    var el = $('#sync-status');
+    if (el) el.innerHTML = syncStatusHtml();
+  }
+  function syncStatusHtml() {
+    if (!sync.cfg) return '';
+    var map = { syncing: '동기화 중…', ok: '동기화됨 (' + fmtAgo(sync.lastSyncAt) + ')', idle: '대기 중', offline: '오프라인 — 연결되면 자동 동기화', error: '오류: ' + esc(sync.error) };
+    var cls = sync.status === 'error' ? 'bad' : sync.status === 'ok' ? 'good' : 'muted';
+    return '<span class="' + cls + '">' + (map[sync.status] || sync.status) + '</span>';
+  }
+  function updateBadge() {
+    var b = $('#storage-badge');
+    if (!b) return;
+    if (!state.storageOk) { b.textContent = '저장 안 됨'; b.className = 'badge muted'; return; }
+    if (!sync.cfg) { b.textContent = '이 기기에만 저장'; b.className = 'badge muted'; return; }
+    var t = { syncing: '동기화 중…', ok: '동기화됨 · ' + fmtAgo(sync.lastSyncAt), idle: '동기화 대기', offline: '오프라인 · 나중에 동기화', error: '동기화 오류' }[sync.status] || '동기화';
+    b.textContent = t;
+    b.className = 'badge ' + (sync.status === 'error' ? 'personal' : sync.status === 'ok' ? 'sold' : 'stock');
+  }
+  function scheduleSync(ms) {
+    if (!sync.cfg) return;
+    clearTimeout(sync.timer);
+    sync.timer = setTimeout(function () { runSync('change'); }, ms || 1500);
+  }
+  function isFormRoute() { var n = parseHash().name; return n === 'add' || n === 'edit'; }
+  function runSync(reason) {
+    if (!sync.cfg) return Promise.resolve(false);
+    if (sync.busy) { sync.pending = true; return Promise.resolve(false); }
+    if (!navigator.onLine) { setSyncStatus('offline'); return Promise.resolve(false); }
+    sync.busy = true;
+    setSyncStatus('syncing');
+    var cfg = sync.cfg;
+    return ghGet(cfg).then(function (res) {
+      var remote = res.exists && res.data ? normalize(res.data) : null;
+      var local = localSet();
+      var merged = remote ? mergeData(local, remote) : mergeData(local, { items: [], expenses: [], deleted: [] });
+      var localChanged = fingerprint(merged) !== fingerprint(local);
+      var remoteChanged = !remote || fingerprint(merged) !== fingerprint({ items: remote.items, expenses: remote.expenses, deleted: remote.deleted });
+      if (localChanged) {
+        applySet(merged);
+        save({ silent: true });
+        if (!isFormRoute()) render();
+      }
+      if (remoteChanged) {
+        var payload = { app: 'resale-ledger', version: 2, savedAt: nowIso(), items: merged.items, expenses: merged.expenses, deleted: merged.deleted };
+        return ghPut(cfg, payload, res.exists ? res.sha : null);
+      }
+    }).then(function () {
+      sync.lastSyncAt = nowIso();
+      sync.error = '';
+      sync.retries = 0;
+      saveSyncCfg();
+      setSyncStatus('ok');
+      return true;
+    }).catch(function (e) {
+      console.warn('sync failed', e);
+      sync.error = syncErrorMessage(e);
+      setSyncStatus(navigator.onLine ? 'error' : 'offline');
+      if (e && (e.status === 409 || e.status === 422) && sync.retries < 3) { sync.retries++; sync.pending = true; }
+      return false;
+    }).then(function (ok) {
+      sync.busy = false;
+      if (sync.pending) { sync.pending = false; scheduleSync(ok ? 800 : 2000); }
+      return ok;
+    });
+  }
+  function connectSync(owner, repo, token) {
+    owner = String(owner || '').trim(); repo = String(repo || '').trim(); token = String(token || '').trim();
+    if (!owner || !repo || !token) { toast('아이디, 저장소 이름, 토큰을 모두 입력하세요.'); return Promise.resolve(false); }
+    var cfg = { owner: owner, repo: repo, token: token };
+    toast('연결을 확인하는 중…');
+    return ghCheckRepo(cfg).then(function () {
+      sync.cfg = cfg;
+      sync.error = '';
+      sync.retries = 0;
+      saveSyncCfg();
+      setSyncStatus('idle');
+      return runSync('connect').then(function (ok) {
+        toast(ok ? '동기화가 연결됐습니다.' : '연결은 됐지만 첫 동기화에 실패했습니다: ' + sync.error, { duration: 5000 });
+        render();
+        return ok;
+      });
+    }).catch(function (e) {
+      sync.error = syncErrorMessage(e);
+      modal({ title: '연결 실패', body: sync.error });
+      return false;
+    });
+  }
+  function disconnectSync() {
+    sync.cfg = null; sync.status = 'off'; sync.error = ''; sync.lastSyncAt = null;
+    clearTimeout(sync.timer);
+    saveSyncCfg();
+    updateBadge();
+  }
+  function syncSetupLink() {
+    var c = sync.cfg;
+    return appUrl() + '#/sync-setup?c=' + encodeURIComponent(b64encodeUtf8(JSON.stringify({ o: c.owner, r: c.repo, t: c.token })));
+  }
+  function handleSetupLink() {
+    var h = location.hash || '';
+    if (h.indexOf('#/sync-setup') !== 0) return false;
+    var m = /[?&]c=([^&]+)/.exec(h);
+    var cfg = null;
+    try { var j = JSON.parse(b64decodeUtf8(decodeURIComponent(m[1]))); cfg = { owner: String(j.o || ''), repo: String(j.r || ''), token: String(j.t || '') }; } catch (e) { cfg = null; }
+    try { history.replaceState(null, '', location.pathname + location.search + '#/settings'); } catch (e) { location.hash = '#/settings'; }
+    if (!cfg || !cfg.owner || !cfg.repo || !cfg.token) { modal({ title: '설정 링크 오류', body: '동기화 설정 링크가 올바르지 않습니다. 원래 기기에서 링크를 다시 복사해 주세요.' }); return true; }
+    modal({ title: '기기 간 동기화 연결', html: '<p>이 기기를 <strong>' + esc(cfg.owner) + '/' + esc(cfg.repo) + '</strong> 저장소와 동기화하도록 연결할까요?</p>' + (sync.cfg ? '<p class="bad small">이미 연결된 설정(' + esc(sync.cfg.owner) + '/' + esc(sync.cfg.repo) + ')을 바꿉니다.</p>' : '') + '<p class="muted small">현재 이 기기에 있는 장부는 지워지지 않고 합쳐집니다.</p>',
+      actions: [{ label: '취소', value: false }, { label: '연결', value: true, kind: 'primary' }], dismissValue: false }).then(function (ok) {
+      if (!ok) return;
+      connectSync(cfg.owner, cfg.repo, cfg.token);
+    });
+    return true;
+  }
+  function setupSyncTriggers() {
+    document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') scheduleSync(300); });
+    window.addEventListener('online', function () { scheduleSync(300); });
+    window.addEventListener('offline', function () { if (sync.cfg) setSyncStatus('offline'); });
+    window.addEventListener('pageshow', function () { scheduleSync(300); });
+    setInterval(function () { if (sync.cfg && document.visibilityState === 'visible' && !sync.busy) runSync('interval'); }, 120000);
+    setInterval(function () { if (sync.cfg && sync.status === 'ok') updateBadge(); }, 30000);
   }
 
   // ---------- 라우터 ----------
@@ -405,7 +669,7 @@
       if (active) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
     });
     bindView(r);
-    $('#storage-badge').textContent = state.storageOk ? '이 기기에만 저장' : '저장 안 됨';
+    updateBadge();
   }
 
   // ---------- 화면: 장부 목록 ----------
@@ -458,8 +722,8 @@
       return '<option value="' + o[0] + '"' + (state.ui.sort === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
     }).join('');
     var html = '';
-    if (!all.length) {
-      html += '<div class="notice info"><strong>처음 오셨군요.</strong> 장부는 이 기기의 이 브라우저(' + esc(browserName()) + ')에만 저장되고, 다른 기기와 자동으로 동기화되지 않습니다. 다른 기기에서 쓰려면 설정의 백업 파일을 옮겨 복원하세요.</div>';
+    if (!all.length && !sync.cfg) {
+      html += '<div class="notice info"><strong>처음 오셨군요.</strong> 장부는 이 기기의 이 브라우저(' + esc(browserName()) + ')에 저장됩니다. 갤럭시·아이폰 등 다른 기기에서도 같은 장부를 보려면 <a href="#/settings">설정 → 기기 간 동기화</a>를 연결하세요.</div>';
     }
     html += '<div class="stats">' +
       '<div class="stat"><div class="k">누적 순확정수익</div><div class="v ' + (s.profit >= 0 ? 'good' : 'bad') + '">' + fmtSigned(s.profit) + '</div><div class="s">판매 ' + s.soldCount + '건</div></div>' +
@@ -618,6 +882,7 @@
       confirmModal('거래 삭제', '"' + (it ? it.name : '') + '" 기록을 삭제할까요? 되돌릴 수 없습니다.', '삭제', true).then(function (ok) {
         if (!ok) return;
         state.data.items = state.data.items.filter(function (x) { return x.id !== id; });
+        markDeleted('item', id);
         save();
         toast('삭제했습니다.');
         location.hash = '#/ledger';
@@ -726,6 +991,7 @@
         confirmModal('지출 삭제', '이 지출 기록을 삭제할까요?', '삭제', true).then(function (ok) {
           if (!ok) return;
           state.data.expenses = state.data.expenses.filter(function (x) { return x.id !== b.dataset.del; });
+          markDeleted('expense', b.dataset.del);
           if (state.editingExpense === b.dataset.del) state.editingExpense = null;
           save(); render(); toast('삭제했습니다.');
         });
@@ -735,11 +1001,35 @@
 
   // ---------- 화면: 설정 ----------
   var deferredInstall = null;
+  function renderSyncCard() {
+    var html = '<div class="card" id="sync-card"><h2>기기 간 동기화 <small>GitHub 비공개 저장소</small></h2>';
+    if (sync.cfg) {
+      html += '<div class="notice info small" style="margin-bottom:10px"><strong>연결됨:</strong> ' + esc(sync.cfg.owner) + '/' + esc(sync.cfg.repo) + '<br>상태: <span id="sync-status">' + syncStatusHtml() + '</span></div>' +
+        '<p class="small muted">이 기기에서 적은 내용은 몇 초 안에 저장소에 올라가고, 다른 기기는 앱을 열 때(그리고 2분마다) 자동으로 받아옵니다. 두 기기에서 각각 적어도 합쳐지며, 삭제도 반영됩니다.</p>' +
+        '<div class="btn-stack">' +
+        '<button type="button" class="btn primary" id="btn-sync-now">지금 동기화</button>' +
+        '<button type="button" class="btn" id="btn-sync-link">다른 기기용 설정 링크 복사</button>' +
+        '<button type="button" class="btn danger" id="btn-sync-off">연결 해제 (이 기기만)</button>' +
+        '</div>' +
+        '<p class="tiny muted" style="margin:8px 0 0">설정 링크에는 토큰이 들어 있습니다. 카카오톡 "나와의 채팅" 등 <strong>내 기기로만</strong> 보내고, 다른 기기에서 링크를 열어 연결한 뒤에는 메시지를 지우세요.</p>';
+    } else {
+      html += '<p class="small muted">갤럭시·아이폰 등 여러 기기에서 <strong>같은 장부</strong>를 쓰려면, 본인 GitHub 계정의 <strong>비공개(Private)</strong> 저장소에 장부 파일을 자동으로 올리고 내려받도록 연결하세요. 무료이며, 장부는 본인 계정 안에만 저장됩니다. 발급 방법은 설명서의 "기기 간 동기화"를 보세요.</p>' +
+        '<form id="sync-form" novalidate>' +
+        '<div class="field"><label>GitHub 아이디</label><input type="text" name="owner" value="' + esc(defaultOwner()) + '" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="예: my-github-id"></div>' +
+        '<div class="field"><label>비공개 저장소 이름</label><input type="text" name="repo" value="resale-ledger-data" autocomplete="off" autocapitalize="none" spellcheck="false"></div>' +
+        '<div class="field"><label>토큰 (Fine-grained personal access token)</label><input type="password" name="token" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="github_pat_로 시작"><div class="hint">저장소 접근: 위 저장소만 · 권한: Contents → Read and write</div></div>' +
+        '<button type="submit" class="btn primary block">연결 확인 후 동기화 시작</button>' +
+        '</form>' +
+        '<p class="tiny muted" style="margin:8px 0 0">이미 다른 기기에서 연결했다면, 그 기기의 설정에서 "다른 기기용 설정 링크 복사"로 링크를 만들어 이 기기에서 열면 입력 없이 연결됩니다.</p>';
+    }
+    return html + '</div>';
+  }
   function renderSettings() {
     var d = state.data;
     var url = appUrl();
     var est = state.storageEstimate;
     var html = '';
+    html += renderSyncCard();
     html += '<div class="card"><h2>앱 링크 공유</h2>' +
       '<p class="small muted">아래 주소를 카카오톡 "나와의 채팅"이나 다른 사람에게 보내면, 받은 사람은 링크를 눌러 바로 이 앱을 쓸 수 있습니다. 공유되는 것은 <strong>앱 주소와 소개 문구뿐</strong>이며, 내 장부 내용은 포함되지 않습니다. 링크를 연 사람에게는 빈 장부가 열립니다.</p>' +
       '<div class="urlbox" id="app-url">' + esc(url) + '</div>' +
@@ -747,14 +1037,16 @@
       '<p class="tiny muted" style="margin:8px 0 0">공유하기는 지원되는 휴대폰에서 공유창을 엽니다. 지원되지 않으면 링크 복사로 대신합니다.</p>' +
       '</div>';
     html += '<div class="card"><h2>장부 데이터 안내</h2>' +
-      '<div class="notice warn small" style="margin-bottom:10px"><strong>기기 간 자동 동기화는 없습니다.</strong> 장부는 지금 사용 중인 이 기기의 이 브라우저(' + esc(browserName()) + ')에만 저장됩니다. 같은 주소를 다른 기기나 다른 브라우저에서 열면 빈 장부가 보입니다.</div>' +
-      '<div class="kv"><div class="k">저장 위치</div><div>' + esc(browserName()) + ' · 이 기기</div>' +
+      (sync.cfg
+        ? '<div class="notice info small" style="margin-bottom:10px">이 기기의 장부는 <strong>' + esc(sync.cfg.owner) + '/' + esc(sync.cfg.repo) + '</strong> 비공개 저장소와 동기화됩니다. 앱 주소를 다른 사람이 열어도 내 장부는 보이지 않습니다(토큰이 있는 기기만 접근).</div>'
+        : '<div class="notice warn small" style="margin-bottom:10px"><strong>기기 간 자동 동기화가 꺼져 있습니다.</strong> 장부는 지금 사용 중인 이 기기의 이 브라우저(' + esc(browserName()) + ')에만 저장됩니다. 같은 주소를 다른 기기나 다른 브라우저에서 열면 빈 장부가 보입니다. 위의 "기기 간 동기화"를 연결하면 해결됩니다.</div>') +
+      '<div class="kv"><div class="k">저장 위치</div><div>' + esc(browserName()) + ' · 이 기기' + (sync.cfg ? ' + GitHub 비공개 저장소' : '') + '</div>' +
       '<div class="k">거래 기록</div><div>' + d.items.length + '건</div>' +
       '<div class="k">기타 지출</div><div>' + d.expenses.length + '건</div>' +
       '<div class="k">마지막 백업</div><div>' + esc(fmtDateTime(d.settings.lastBackupAt)) + '</div>' +
       (est ? '<div class="k">저장 공간</div><div>' + est + '</div>' : '') +
       '</div>' +
-      (env.ios ? '<p class="tiny muted" style="margin:10px 0 0">아이폰은 Safari와 홈 화면에 추가한 앱의 저장 공간이 서로 다릅니다. 옮길 때는 백업 → 복원을 이용하세요.</p>' : '') +
+      (env.ios ? '<p class="tiny muted" style="margin:10px 0 0">아이폰은 Safari와 홈 화면에 추가한 앱의 저장 공간이 서로 다릅니다. 동기화를 켰다면 홈 화면 앱에서 설정 링크로 한 번 더 연결하고, 아니면 백업 → 복원을 이용하세요.</p>' : '') +
       '</div>';
     html += '<div class="card"><h2>백업 · 복원</h2>' +
       '<p class="small muted">브라우저 데이터 삭제, 기기 변경, 앱 삭제에 대비해 <strong>백업 파일을 주기적으로 저장</strong>하세요. 백업 파일은 이 앱에서만 열리는 JSON 파일입니다.</p>' +
@@ -784,7 +1076,7 @@
       (env.inApp ? '<div class="btn-stack" style="margin-top:8px"><button type="button" class="btn" id="btn-open-external">기본 브라우저로 열기</button></div>' : '') +
       '</div>';
     html += '<div class="card"><h2>앱 정보</h2>' +
-      '<div class="kv"><div class="k">이름</div><div>' + APP_NAME + '</div><div class="k">버전</div><div>' + APP_VERSION + '</div><div class="k">데이터 전송</div><div>없음 (외부 서버로 어떤 데이터도 보내지 않음)</div><div class="k">오프라인</div><div>' + (state.swReady ? '지원 (한 번 열어두면 인터넷 없이도 실행)' : '이 브라우저에서는 미지원 또는 준비 중') + '</div></div>' +
+      '<div class="kv"><div class="k">이름</div><div>' + APP_NAME + '</div><div class="k">버전</div><div>' + APP_VERSION + '</div><div class="k">데이터 전송</div><div>' + (sync.cfg ? '내 GitHub 비공개 저장소로만 (동기화)' : '없음 (외부 서버로 어떤 데이터도 보내지 않음)') + '</div><div class="k">오프라인</div><div>' + (state.swReady ? '지원 (한 번 열어두면 인터넷 없이도 실행)' : '이 브라우저에서는 미지원 또는 준비 중') + '</div></div>' +
       '<div class="btn-stack" style="margin-top:12px"><button type="button" class="btn" id="btn-reload">최신 버전으로 새로고침</button><button type="button" class="btn danger" id="btn-wipe">이 기기의 장부 전체 삭제</button></div>' +
       '</div>';
     return html;
@@ -805,23 +1097,48 @@
     on('#btn-open-external', openExternal);
     on('#btn-reload', function () { location.reload(); });
     on('#btn-wipe', function () {
-      modal({ title: '장부 전체 삭제', html: '<p>이 기기·브라우저에 저장된 거래 <strong>' + state.data.items.length + '건</strong>과 기타 지출 <strong>' + state.data.expenses.length + '건</strong>을 모두 지웁니다.</p><p class="bad"><strong>되돌릴 수 없습니다.</strong> 먼저 백업 파일을 저장했는지 확인하세요.</p>',
+      modal({ title: '장부 전체 삭제', html: '<p>이 기기·브라우저에 저장된 거래 <strong>' + state.data.items.length + '건</strong>과 기타 지출 <strong>' + state.data.expenses.length + '건</strong>을 모두 지웁니다.</p>' + (sync.cfg ? '<p class="small">동기화 연결도 이 기기에서 해제됩니다. GitHub 저장소의 사본과 다른 기기의 장부는 지워지지 않습니다.</p>' : '') + '<p class="bad"><strong>되돌릴 수 없습니다.</strong> 먼저 백업 파일을 저장했는지 확인하세요.</p>',
         actions: [{ label: '취소', value: false }, { label: '모두 삭제', value: true, kind: 'danger' }], dismissValue: false }).then(function (ok) {
         if (!ok) return;
+        disconnectSync();
         state.data = emptyData();
-        save();
+        save({ silent: true });
         toast('장부를 모두 삭제했습니다.');
         render();
       });
     });
     var rf = $('#restore-file');
     if (rf) rf.addEventListener('change', function () { var f = rf.files && rf.files[0]; rf.value = ''; restoreFromFile(f); });
+    // 동기화
+    var sf = $('#sync-form');
+    if (sf) sf.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var f = sf.elements;
+      var btn = sf.querySelector('button[type=submit]');
+      btn.disabled = true;
+      connectSync(f.owner.value, f.repo.value, f.token.value).then(function () { btn.disabled = false; });
+    });
+    on('#btn-sync-now', function () { runSync('manual').then(function (ok) { toast(ok ? '동기화했습니다.' : '동기화 실패: ' + sync.error, { duration: 4000 }); }); });
+    on('#btn-sync-link', function () {
+      confirmModal('다른 기기용 설정 링크', '이 링크에는 동기화 토큰이 들어 있습니다. 내 다른 기기(카카오톡 나와의 채팅 등)로만 보내고, 연결한 뒤에는 메시지를 지우세요.', '링크 복사').then(function (ok) {
+        if (!ok) return;
+        copyText(syncSetupLink()).then(function (done) { toast(done ? '설정 링크를 복사했습니다. 다른 기기에서 열어 "연결"을 누르세요.' : '복사에 실패했습니다.', { duration: 4000 }); });
+      });
+    });
+    on('#btn-sync-off', function () {
+      confirmModal('동기화 연결 해제', '이 기기의 동기화 연결만 끊습니다. 이 기기의 장부와 GitHub 저장소의 사본, 다른 기기의 장부는 그대로 남습니다.', '연결 해제', true).then(function (ok) {
+        if (!ok) return;
+        disconnectSync();
+        toast('동기화 연결을 해제했습니다.');
+        render();
+      });
+    });
     if (navigator.storage && navigator.storage.estimate && !state.storageEstimate) {
       navigator.storage.estimate().then(function (e) {
         if (e && e.usage != null) {
           var kb = Math.round(e.usage / 1024);
           state.storageEstimate = (kb < 1024 ? kb + ' KB' : (kb / 1024).toFixed(1) + ' MB') + ' 사용';
-          if (parseHash().name === 'settings') render();
+          if (parseHash().name === 'settings' && !$('#sync-form input[name=token]:focus')) render();
         }
       }).catch(function () { /* ignore */ });
     }
@@ -893,7 +1210,7 @@
     window.addEventListener('beforeinstallprompt', function (e) {
       e.preventDefault();
       deferredInstall = e;
-      if (parseHash().name === 'settings') render();
+      if (parseHash().name === 'settings' && !$('#sync-form input[name=token]:focus')) render();
     });
     if (!('serviceWorker' in navigator)) return;
     if (location.protocol !== 'https:' && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') return;
@@ -924,11 +1241,17 @@
 
   // ---------- 시작 ----------
   load();
+  loadSync();
   showInAppBanner();
   window.addEventListener('hashchange', render);
+  var badge = $('#storage-badge');
+  if (badge) { badge.style.cursor = 'pointer'; badge.addEventListener('click', function () { location.hash = '#/settings'; }); }
+  var viaSetupLink = handleSetupLink();
   render();
   setupPwa();
+  setupSyncTriggers();
+  if (!viaSetupLink) runSync('start');
 
   // 디버깅/검증용 (개인정보 없음)
-  window.__ledger = { version: APP_VERSION, appUrl: appUrl, stats: function () { return calcStats(state.data.items); }, count: function () { return { items: state.data.items.length, expenses: state.data.expenses.length }; } };
+  window.__ledger = { version: APP_VERSION, appUrl: appUrl, stats: function () { return calcStats(state.data.items); }, count: function () { return { items: state.data.items.length, expenses: state.data.expenses.length, deleted: (state.data.deleted || []).length }; }, syncStatus: function () { return { status: sync.status, error: sync.error, lastSyncAt: sync.lastSyncAt, connected: !!sync.cfg }; }, sync: function () { return runSync('debug'); } };
 })();
