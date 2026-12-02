@@ -2,7 +2,7 @@
  * 앱 파일만 캐시합니다. 장부 데이터는 다루지 않으며 외부로 보내지 않습니다.
  * 상대 경로를 쓰므로 /resale-ledger/ 같은 하위 경로에서도 그대로 동작합니다.
  */
-var CACHE_VERSION = 'resale-ledger-v1.1.0';
+var CACHE_VERSION = 'resale-ledger-v1.2.0';
 var SHELL = [
   './',
   './index.html',
